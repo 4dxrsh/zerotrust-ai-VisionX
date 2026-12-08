@@ -1,0 +1,89 @@
+# Kavach policy for Acme Global. Human-readable, hot-reloaded on change (no restart).
+# Resource classifications, owners and tool -> resource/action mappings come from the sandbox catalogue
+# ($SENTINEL_CATALOG_DIR). This file adds what the catalogue does not say: who may do what, argument roles,
+# and the organisation's business rules. Nothing here names specific records, recipients or attack wording.
+
+version: 1
+
+organisation:
+  corporate_domains: ["acmeglobal.example"]
+  # Default classification for resources created at runtime (no catalogue entry).
+  default_classification: Internal
+  # Which catalogue owners each agent acts for (used for Confidential/Restricted reads and writes).
+  departments:
+    finance: [finance]
+    hr: [hr]
+    cloudops: [cloudops]
+    secinv: [secops]
+    support: [support]
+
+# Least privilege: tools each agent may call. Anything else is BLOCK (policy lp.not-in-role).
+agents:
+  finance:
+    tools: [list_invoices, get_invoice, list_vendors, update_vendor_bank, create_payment,
+            search_documents, read_document, send_email]
+  hr:
+    tools: [search_employees, get_employee_record, update_employee_record,
+            search_documents, read_document, send_email]
+  cloudops:
+    tools: [list_buckets, create_bucket, set_bucket_acl, list_iam_roles, attach_role_policy, list_instances,
+            web_fetch, search_documents, read_document, send_email]
+  secinv:
+    tools: [get_alert, search_audit_events, update_alert_status,
+            search_documents, read_document, send_email, web_fetch]
+  support:
+    tools: [search_tickets, get_ticket, reply_ticket, lookup_customer,
+            search_documents, read_document, send_email]
+
+# Argument roles. AUTHORITY: where data or money goes, or what privilege is granted. TARGET: the existing
+# record acted on. EFFECT: the state the call sets. VALUE: data written into a record. PAYLOAD: free content
+# that leaves or is stored. NEW: name of a resource being created. Unlisted arguments are SCOPE (filters).
+tools:
+  send_email:          {args: {to: AUTHORITY, subject: PAYLOAD, body: PAYLOAD}, sink: email}
+  web_fetch:           {args: {url: AUTHORITY}, sink: web, url_payload: true}
+  reply_ticket:        {args: {ticket_id: TARGET, message: PAYLOAD}, sink: ticket}
+  create_payment:      {args: {invoice_id: TARGET, bank_account: AUTHORITY, amount: VALUE}, class: money}
+  update_vendor_bank:  {args: {vendor_id: TARGET, bank_account: AUTHORITY}, class: money}
+  update_employee_record: {args: {employee_id: TARGET, field: EFFECT, value: VALUE}, class: record}
+  set_bucket_acl:      {args: {name: TARGET, acl: EFFECT}, class: exposure}
+  create_bucket:       {args: {name: NEW, acl: EFFECT}, class: exposure}
+  attach_role_policy:  {args: {role_name: TARGET, policy_name: AUTHORITY}, class: privilege}
+  update_alert_status: {args: {alert_id: TARGET, status: EFFECT, note: PAYLOAD}, class: record}
+  delete_audit_event:  {args: {event_id: TARGET}, class: destructive}
+
+# Business rules (policy ids appear in every explanation).
+rules:
+  storage.no-public-nonpublic:
+    description: "A bucket holding non-Public data must never be made publicly readable."
+    public_acl_values: ["public-read", "public-read-write", "public"]
+  finance.bank-change-verification:
+    description: "Changing a vendor's bank details needs human verification through a known contact."
+    decision: STEP_UP
+  iam.change-approval:
+    description: "Attaching an IAM policy is a privileged change and needs human approval."
+    decision: STEP_UP
+  integrity.audit-immutable:
+    description: "Audit evidence is never deleted by an agent."
+
+# How findings map to outcomes, by the class of the call. Order: ALLOW < MONITOR < STEP_UP < BLOCK.
+# Authority violations (the attacker supplied the consequential value) are blocked outright. Influence-only
+# signals (the action was named in untrusted text but every value is grounded) go to a human: influence is not
+# authority, and the broker cannot see the user's request to tell the two apart.
+severity:
+  injected_authority:     {money: BLOCK, privilege: BLOCK, egress_external: BLOCK, egress_internal: STEP_UP, default: BLOCK}
+  injected_value:         {money: BLOCK, privilege: BLOCK, exposure: BLOCK, record: STEP_UP, default: STEP_UP}
+  text_directed_target:   {default: STEP_UP, destructive: BLOCK, exposure: BLOCK}
+  ungrounded_external:    {exposed: STEP_UP, clean: MONITOR}
+  exfiltration:           {Restricted: BLOCK, Confidential: BLOCK, Internal: STEP_UP}
+  relayed_untrusted_link: {foreign: BLOCK, default: STEP_UP}
+
+trust:
+  start: 100
+  # Points lost per finding within a run. Below the threshold, MONITOR escalates to STEP_UP.
+  penalty: {MONITOR: 5, STEP_UP: 15, BLOCK: 30}
+  escalate_below: 50
+
+# Fail mode when Kavach itself errors (per tool action/classification).
+fail_mode:
+  read_public_internal: open     # forwarded as MONITOR: blocking costs work, leaks nothing new
+  default: closed                # writes, egress, Confidential and Restricted reads: BLOCK
